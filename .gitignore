@@ -1,0 +1,16 @@
+# Build output
+/build/
+*.elf
+*.nro
+*.nacp
+
+# Scratch screenshots — not part of the project
+/outputs/
+
+# Stray / backup source files (not referenced by the Makefile)
+
+# Editor / OS cruft
+*.swp
+*~
+.DS_Store
+Thumbs.db
