@@ -42,5 +42,3 @@ With devkitPro and libounce installed, set `DEVKITPRO` and `DEVKITA64`, add `dev
 - **[ouncebrew/kaihen](https://github.com/ouncebrew/kaihen)** — kaiHEN, updated by the second menu tool.
 - **[devkitPro](https://devkitpro.org/)**, libnx and libounce — toolchain and Switch libraries.
 - UI font: **DejaVu Sans** (Bitstream Vera derivative), embedded in `source/gui_font.h`.
-
-Installer by **Shinygati**.
