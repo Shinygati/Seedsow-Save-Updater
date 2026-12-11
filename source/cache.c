@@ -76,7 +76,7 @@ int cache_load(const char *commit, char names[][128], Buf *files, int *count) {
 int cache_store(const char *commit, const char names[][128], const Buf *files, int count) {
     if (!cache_valid_commit(commit) || count <= 0 || count > CACHE_MAX_FILES) return -1;
     char folder[256], path[512], temp[512], index_path[512];
-    if (make_dir("sdmc:/switch") || make_dir("sdmc:/switch/Seedsow-Save-Updater") || make_dir(CACHE_ROOT)) return -1;
+    if (make_dir("sdmc:/switch") || make_dir("sdmc:/switch/seedsow-save-updater") || make_dir(CACHE_ROOT)) return -1;
     snprintf(folder, sizeof(folder), CACHE_ROOT "/%s", commit);
     if (make_dir(folder)) return -1;
     snprintf(path, sizeof(path), "%s/files", folder);

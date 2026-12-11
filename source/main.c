@@ -11,6 +11,7 @@
 #include "gui.h"
 #include "config.h"
 #include "cache.h"
+#include "installed.h"
 
 /* ---------- logging ---------- */
 static FILE *g_log = NULL;
@@ -29,10 +30,10 @@ static FILE *g_log = NULL;
 static char lua_modules[MAX_REMOTE_FILES][128];
 static int module_count;
 
-/* Artemis common/ and seedsow_save/ files — all written to save:/ root */
+/* Artemis release files — all written to save:/ root */
 #define MAX_COMMON_FILES 16
-static const char *common_filenames[MAX_COMMON_FILES + 1] = { ARTEMIS_COMMON_FILES, NULL };
-static const char *save_filenames[]                       = { ARTEMIS_SAVE_FILES,   NULL };
+static const char *const artemis_filenames[] = { ARTEMIS_FILES, NULL };
+static const char *common_filenames[MAX_COMMON_FILES + 1];
 static Buf downloaded_common[MAX_COMMON_FILES];
 static int common_count;
 
@@ -41,6 +42,41 @@ static Buf downloaded_modules[MAX_REMOTE_FILES];
 static char save_error[256];
 static CURL *download_client;
 static char download_error[256];
+static char http_proxy[512];
+
+static char *trim(char *s) {
+    while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') s++;
+    char *end = s + strlen(s);
+    while (end > s && (end[-1] == ' ' || end[-1] == '\t' || end[-1] == '\r' || end[-1] == '\n'))
+        *--end = '\0';
+    return s;
+}
+
+static void load_proxy_config(void) {
+    FILE *config = fopen("sdmc:/switch/seedsow-save-updater/config.ini", "r");
+    if (!config) {
+        LOG("proxy: direct connection\n");
+        return;
+    }
+    char line[1024];
+    while (fgets(line, sizeof(line), config)) {
+        char *entry = trim(line);
+        if (!*entry || *entry == '#' || *entry == ';') continue;
+        char *equals = strchr(entry, '=');
+        if (!equals) continue;
+        *equals = '\0';
+        char *key = trim(entry);
+        char *value = trim(equals + 1);
+        if (strcmp(key, "proxy")) continue;
+        if (strlen(value) < sizeof(http_proxy)) {
+            strcpy(http_proxy, value);
+            LOG("proxy: %s\n", http_proxy[0] ? "enabled" : "disabled");
+        } else {
+            LOG("proxy: configured URL is too long\n");
+        }
+    }
+    fclose(config);
+}
 
 static void clear_common(void) {
     for (int i = 0; i < MAX_COMMON_FILES; i++) {
@@ -97,6 +133,7 @@ static int fetch(const char *url, Buf *out) {
     char error_buffer[CURL_ERROR_SIZE] = {0};
     curl_easy_setopt(c, CURLOPT_ERRORBUFFER, error_buffer);
     curl_easy_setopt(c, CURLOPT_URL, url);
+    if (http_proxy[0]) curl_easy_setopt(c, CURLOPT_PROXY, http_proxy);
     curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, cb_write);
     curl_easy_setopt(c, CURLOPT_WRITEDATA, out);
     curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
@@ -170,28 +207,30 @@ static int json_str(const char *json, const char *key, char *out, size_t outsz) 
     return *p == '"' ? 0 : -1;
 }
 
-/* Find first .zip "browser_download_url" in a GitHub releases JSON blob.
-   Format is: "browser_download_url":"https://..." (no spaces around colon) */
-static int json_asset_url(const char *json, char *out, size_t outsz) {
+static int json_asset_url(const char *json, const char *key, char *out, size_t outsz) {
+    char search[64];
+    snprintf(search, sizeof(search), "\"%s\"", key);
     const char *p = json;
-    while ((p = strstr(p, "\"browser_download_url\"")) != NULL) {
-        p += strlen("\"browser_download_url\"");
-        /* skip optional whitespace then exactly one colon */
+    while ((p = strstr(p, search)) != NULL) {
+        p += strlen(search);
         while (*p == ' ' || *p == '\t') p++;
         if (*p != ':') { p++; continue; }
         p++;
-        /* skip optional whitespace then opening quote */
         while (*p == ' ' || *p == '\t') p++;
         if (*p != '"') continue;
         p++;
         size_t i = 0;
         while (*p && *p != '"' && i + 1 < outsz) out[i++] = *p++;
         out[i] = '\0';
-        /* prefer the .zip asset; if not a zip keep looking */
         if (i > 4 && strcmp(out + i - 4, ".zip") == 0) return 0;
         out[0] = '\0';
     }
     return -1;
+}
+
+static int json_release_commit(const char *json, char out[64]) {
+    const char *commit = strstr(json, "\"commit\"");
+    return commit ? json_str(commit, "id", out, 64) : -1;
 }
 
 /* Extract sha256 hex from "digest":"sha256:<hex>" */
@@ -232,17 +271,9 @@ static int mkdirs(const char *path) {
 static u32 u16le(const u8 *p) { return p[0] | ((u32)p[1] << 8); }
 static u32 u32le(const u8 *p) { return p[0] | ((u32)p[1]<<8) | ((u32)p[2]<<16) | ((u32)p[3]<<24); }
 
-/* Extract lua/ entries from a GitLab repository archive zip into memory.
-   The archive has entries like:
-     seedsow-semi-untethered-main-<sha>/lua/<filename>.lua
-   We populate lua_modules[] with just the filenames and
-   downloaded_modules[] with the decompressed file contents.
-   commit_sha_out receives the <sha> portion (at least 40 chars).
-   Returns 0 on success, -1 on error. */
-static int zip_extract_lua(const u8 *zip, size_t zip_len,
-                            char commit_sha_out[64]) {
+/* Extract flat lua/ entries from a GitLab release asset into memory. */
+static int zip_extract_lua(const u8 *zip, size_t zip_len) {
     size_t pos = 0;
-    commit_sha_out[0] = '\0';
 
     while (pos + 30 <= zip_len) {
         u32 sig = u32le(zip + pos);
@@ -287,33 +318,12 @@ static int zip_extract_lua(const u8 *zip, size_t zip_len,
         /* Skip directories */
         if (!name[0] || name[strlen(name) - 1] == '/') continue;
 
-        /* We expect: <prefix>/lua/<filename>.lua
-           Find the /lua/ segment. */
-        const char *lua_seg = strstr(name, "/lua/");
-        if (!lua_seg) continue;
-
-        /* Extract commit SHA from the prefix portion of the first match.
-           Prefix format: seedsow-semi-untethered-main-<sha>
-           The SHA is after the last '-' before '/lua/'. */
-        if (!commit_sha_out[0]) {
-            /* Copy prefix up to /lua/ */
-            size_t prefix_len = (size_t)(lua_seg - name);
-            /* Find last '-' in prefix */
-            const char *last_dash = NULL;
-            for (size_t i = 0; i < prefix_len; i++) {
-                if (name[i] == '-') last_dash = name + i;
-            }
-            if (last_dash && (last_dash + 1) < lua_seg) {
-                size_t sha_len = (size_t)(lua_seg - (last_dash + 1));
-                if (sha_len >= 7 && sha_len < 64) {
-                    memcpy(commit_sha_out, last_dash + 1, sha_len);
-                    commit_sha_out[sha_len] = '\0';
-                }
-            }
+        const char *filename = !strncmp(name, "lua/", 4) ? name + 4 : NULL;
+        if (!filename) {
+            const char *lua_seg = strstr(name, "/lua/");
+            if (lua_seg) filename = lua_seg + 5;
         }
-
-        /* Filename is everything after /lua/ */
-        const char *filename = lua_seg + 5; /* skip "/lua/" */
+        if (!filename) continue;
         if (!filename[0]) continue;
         /* Only plain .lua files — no subdirectory separators */
         if (strchr(filename, '/') || strchr(filename, '\\')) continue;
@@ -371,6 +381,86 @@ static int zip_extract_lua(const u8 *zip, size_t zip_len,
     }
 
     return module_count > 0 ? 0 : -1;
+}
+
+static int zip_extract_artemis(const u8 *zip, size_t zip_len) {
+    size_t pos = 0;
+    common_count = 0;
+    while (pos + 30 <= zip_len) {
+        u32 sig = u32le(zip + pos);
+        if (sig != ZIP_LOCAL_SIG) break;
+
+        u16 flags    = u16le(zip + pos + 6);
+        u16 method   = u16le(zip + pos + 8);
+        u32 csize    = u32le(zip + pos + 18);
+        u32 usize    = u32le(zip + pos + 22);
+        u16 fnlen    = u16le(zip + pos + 26);
+        u16 exlen    = u16le(zip + pos + 28);
+        pos += 30;
+
+        if (pos + fnlen > zip_len || fnlen >= 128) break;
+        char name[128] = {0};
+        memcpy(name, zip + pos, fnlen);
+        pos += fnlen + exlen;
+        if (pos + csize > zip_len) break;
+        const u8 *data = zip + pos;
+        pos += csize;
+
+        if (flags & 0x0008) {
+            if (pos + 16 <= zip_len && u32le(zip + pos) == ZIP_DATA_DESC) {
+                csize = u32le(zip + pos + 8);
+                usize = u32le(zip + pos + 12);
+                pos += 16;
+            } else if (pos + 12 <= zip_len) {
+                csize = u32le(zip + pos + 4);
+                usize = u32le(zip + pos + 8);
+                pos += 12;
+            }
+        }
+
+        int file_index = -1;
+        for (int i = 0; artemis_filenames[i]; i++) {
+            if (!strcmp(name, artemis_filenames[i])) { file_index = i; break; }
+        }
+        if (file_index < 0) continue;
+        int duplicate = 0;
+        for (int i = 0; i < common_count; i++)
+            if (!strcmp(common_filenames[i], name)) duplicate = 1;
+        if (duplicate) continue;
+        if (!usize || usize > MAX_FILE || common_count >= MAX_COMMON_FILES) return -1;
+
+        u8 *out_buf = (u8 *)malloc(usize);
+        if (!out_buf) return -1;
+        size_t out_len = 0;
+        if (method == 0) {
+            if (csize != usize) { free(out_buf); return -1; }
+            memcpy(out_buf, data, usize);
+            out_len = usize;
+        } else if (method == 8) {
+            z_stream zs;
+            memset(&zs, 0, sizeof(zs));
+            zs.next_in   = (Bytef *)data;
+            zs.avail_in  = (uInt)csize;
+            zs.next_out  = out_buf;
+            zs.avail_out = (uInt)usize;
+            if (inflateInit2(&zs, -15) != Z_OK) { free(out_buf); return -1; }
+            int r = inflate(&zs, Z_FINISH);
+            out_len = zs.total_out;
+            inflateEnd(&zs);
+            if (r != Z_STREAM_END || out_len != usize) { free(out_buf); return -1; }
+        } else {
+            free(out_buf);
+            continue;
+        }
+
+        common_filenames[common_count] = artemis_filenames[file_index];
+        downloaded_common[common_count].buf = out_buf;
+        downloaded_common[common_count].len = out_len;
+        downloaded_common[common_count].cap = out_len;
+        common_count++;
+        LOG("artemis release: extracted %s (%zu bytes)\n", name, out_len);
+    }
+    return common_count == ARTEMIS_FILE_COUNT ? 0 : -1;
 }
 
 /* Extract lua/ entries from a zip and write them to SD card (kaiHEN flow). */
@@ -485,13 +575,45 @@ static int zip_extract(const u8 *zip, size_t zip_len, int skip_hbmenu) {
     return extracted;
 }
 
-/* ---------- SHA-256 verify ---------- */
-static int sha256_verify(const u8 *data, size_t len, const char *expected_hex) {
+/* ---------- SHA-256 and installed-state helpers ---------- */
+static void sha256_hex(const u8 *data, size_t len, char out[65]) {
     unsigned char hash[32];
     mbedtls_sha256(data, len, hash, 0);
-    char actual[65] = {0};
-    for (int i = 0; i < 32; i++) snprintf(actual + i * 2, 3, "%02x", hash[i]);
+    for (int i = 0; i < 32; i++) snprintf(out + i * 2, 3, "%02x", hash[i]);
+}
+
+static int sha256_verify(const u8 *data, size_t len, const char *expected_hex) {
+    char actual[65];
+    sha256_hex(data, len, actual);
     return strcmp(actual, expected_hex) == 0 ? 0 : -1;
+}
+
+static void save_content_hash(char out[65]) {
+    mbedtls_sha256_context ctx;
+    mbedtls_sha256_init(&ctx);
+    mbedtls_sha256_starts(&ctx, 0);
+    for (int i = 0; i < module_count; i++) {
+        mbedtls_sha256_update(&ctx, (const unsigned char *)lua_modules[i], strlen(lua_modules[i]) + 1);
+        mbedtls_sha256_update(&ctx, (const unsigned char *)&downloaded_modules[i].len, sizeof(downloaded_modules[i].len));
+        mbedtls_sha256_update(&ctx, downloaded_modules[i].buf, downloaded_modules[i].len);
+    }
+    for (int i = 0; i < common_count; i++) {
+        mbedtls_sha256_update(&ctx, (const unsigned char *)common_filenames[i], strlen(common_filenames[i]) + 1);
+        mbedtls_sha256_update(&ctx, (const unsigned char *)&downloaded_common[i].len, sizeof(downloaded_common[i].len));
+        mbedtls_sha256_update(&ctx, downloaded_common[i].buf, downloaded_common[i].len);
+    }
+    unsigned char hash[32];
+    mbedtls_sha256_finish(&ctx, hash);
+    mbedtls_sha256_free(&ctx);
+    for (int i = 0; i < 32; i++) snprintf(out + i * 2, 3, "%02x", hash[i]);
+}
+
+static int confirm_same_version(const char *id, const char *version, const char hash[65]) {
+    if (!installed_matches(id, version, hash)) return 1;
+    LOG("installed: %s already has version %s with the same hash\n", id, version);
+    char question[160];
+    snprintf(question, sizeof(question), "The same version (%s) already installed. Overwrite?", version);
+    return gui_ask(question, NULL, "Yes", "No") == 1;
 }
 
 /* ---------- profile scanning ---------- */
@@ -537,6 +659,13 @@ static void scan_profiles(void) {
 }
 
 /* ---------- write save ---------- */
+static void save_installed_id(int profile_idx, char id[64]) {
+    const AccountUid *uid = &profile_uids[profile_idx];
+    snprintf(id, 64, "save-%016llx-%016llx-%s",
+             (unsigned long long)uid->uid[0], (unsigned long long)uid->uid[1],
+             profiles[profile_idx].full ? "full" : "demo");
+}
+
 static int write_save(int profile_idx, const char *commit_sha) {
     save_error[0] = '\0';
     if (profile_idx < 0 || profile_idx >= nprofiles)
@@ -622,7 +751,7 @@ static int write_save(int profile_idx, const char *commit_sha) {
 
 /* ---------- step names ---------- */
 static const char *save_steps[GUI_STEP_COUNT] = {
-    "Find Seedsow saves", "Download GitLab archive", "Fetch Artemis files",
+    "Find Seedsow saves", "Download GitLab release", "Fetch Artemis release",
     "", "", "Write and commit save"
 };
 
@@ -651,37 +780,48 @@ static void run_save_update(void) {
     int choice = gui_choose(profiles, nprofiles);
     if (choice < 0) return;
 
-    /* Step 1: load lua modules — try cache first, download if not cached */
-    char commit_sha[64] = {0};
-    int from_cache = 0;
+    /* Step 1: resolve the latest GitLab release, then use its cache or asset. */
+    gui_step(GUI_STEP_COMMIT, GUI_ACTIVE, "Fetching latest GitLab release\xe2\x80\xa6");
+    u8 *json_buf = (u8 *)malloc(MAX_JSON);
+    if (!json_buf) {
+        gui_step(GUI_STEP_COMMIT, GUI_FAILED, "Out of memory");
+        gui_result(0, "Memory error", NULL);
+        return;
+    }
+    Buf jb = {json_buf, 0, MAX_JSON};
+    if (fetch(GITLAB_RELEASE_API, &jb) != 0) {
+        free(json_buf);
+        if (gui_cancelled()) return;
+        gui_step(GUI_STEP_COMMIT, GUI_FAILED, "Could not reach GitLab API");
+        gui_result(0, "Release request failed", download_error);
+        return;
+    }
+    json_buf[jb.len < MAX_JSON - 1 ? jb.len : MAX_JSON - 1] = '\0';
 
-    /* Read last known commit SHA from SD card */
-    {
-        char last_sha[64] = {0};
-        FILE *lc = fopen("sdmc:/switch/Seedsow-Save-Updater/last_commit.txt", "r");
-        if (lc) {
-            if (fgets(last_sha, sizeof(last_sha), lc)) {
-                /* strip trailing newline */
-                size_t l = strlen(last_sha);
-                if (l && last_sha[l-1] == '\n') last_sha[--l] = '\0';
-            }
-            fclose(lc);
-        }
-        if (cache_valid_commit(last_sha)) {
-            LOG("cache: trying commit %s\n", last_sha);
-            if (cache_load(last_sha, lua_modules, downloaded_modules, &module_count) == 0) {
-                snprintf(commit_sha, sizeof(commit_sha), "%s", last_sha);
-                from_cache = 1;
-                char cache_msg[80];
-                snprintf(cache_msg, sizeof(cache_msg), "%d Lua files from cache (%.12s)", module_count, commit_sha);
-                gui_step(GUI_STEP_COMMIT, GUI_DONE, cache_msg);
-                LOG("cache hit: %d lua files, commit=%s\n", module_count, commit_sha);
-            }
-        }
+    char release_version[64] = {0}, asset_url[512] = {0}, commit_sha[64] = {0};
+    json_str((char *)json_buf, "tag_name", release_version, sizeof(release_version));
+    json_release_commit((char *)json_buf, commit_sha);
+    json_asset_url((char *)json_buf, "direct_asset_url", asset_url, sizeof(asset_url));
+    free(json_buf);
+    if (!release_version[0] || !asset_url[0]) {
+        gui_step(GUI_STEP_COMMIT, GUI_FAILED, "No release asset found");
+        gui_result(0, "Release error", "Could not find the standalone ZIP in the latest GitLab release.");
+        return;
+    }
+    LOG("gitlab release: version=%s commit=%s asset=%s\n", release_version, commit_sha, asset_url);
+
+    int from_cache = 0;
+    if (cache_valid_commit(commit_sha) &&
+        cache_load(commit_sha, lua_modules, downloaded_modules, &module_count) == 0) {
+        from_cache = 1;
+        char cache_msg[96];
+        snprintf(cache_msg, sizeof(cache_msg), "%d Lua files from cache (%s)", module_count, release_version);
+        gui_step(GUI_STEP_COMMIT, GUI_DONE, cache_msg);
+        LOG("cache hit: %d lua files, commit=%s\n", module_count, commit_sha);
     }
 
     if (!from_cache) {
-        gui_step(GUI_STEP_COMMIT, GUI_ACTIVE, "Downloading GitLab archive\xe2\x80\xa6");
+        gui_step(GUI_STEP_COMMIT, GUI_ACTIVE, "Downloading GitLab release\xe2\x80\xa6");
         u8 *zip_buf = (u8 *)malloc(MAX_ZIP);
         if (!zip_buf) {
             gui_step(GUI_STEP_COMMIT, GUI_FAILED, "Out of memory (need 32 MB)");
@@ -689,110 +829,77 @@ static void run_save_update(void) {
             return;
         }
         Buf zb = {zip_buf, 0, MAX_ZIP};
-        if (fetch(GITLAB_ARCHIVE, &zb) != 0 || zb.len < 4) {
+        if (fetch(asset_url, &zb) != 0 || zb.len < 4) {
             free(zip_buf);
             if (gui_cancelled()) return;
-            gui_step(GUI_STEP_COMMIT, GUI_FAILED, "Could not download GitLab archive. Check internet connection.");
+            gui_step(GUI_STEP_COMMIT, GUI_FAILED, "Could not download GitLab release");
             gui_result(0, "Download failed", download_error[0] ? download_error : "Server returned an empty archive");
             return;
         }
 
-        if (zip_extract_lua(zip_buf, zb.len, commit_sha) != 0) {
+        if (zip_extract_lua(zip_buf, zb.len) != 0) {
             free(zip_buf);
             clear_downloads();
             if (gui_cancelled()) return;
-            gui_step(GUI_STEP_COMMIT, GUI_FAILED, "No Lua modules found in archive");
-            gui_result(0, "Archive error", "Could not find any lua/*.lua files in the downloaded archive.");
+            gui_step(GUI_STEP_COMMIT, GUI_FAILED, "No Lua modules found in release archive");
+            gui_result(0, "Archive error", "Could not find any lua/*.lua files in the downloaded release archive.");
             return;
         }
         free(zip_buf);
 
-        /* Store to cache and record last commit */
-        if (cache_valid_commit(commit_sha)) {
-            if (cache_store(commit_sha, lua_modules, downloaded_modules, module_count) == 0) {
-                cache_prune(commit_sha);
-                /* Write last_commit.txt (cache_store already created the directory) */
-                FILE *lc = fopen("sdmc:/switch/Seedsow-Save-Updater/last_commit.txt", "w");
-                if (lc) { fputs(commit_sha, lc); fclose(lc); }
-                LOG("cache: stored %d files for commit %s\n", module_count, commit_sha);
-            }
+        if (cache_valid_commit(commit_sha) &&
+            cache_store(commit_sha, lua_modules, downloaded_modules, module_count) == 0) {
+            cache_prune(commit_sha);
+            FILE *lc = fopen("sdmc:/switch/seedsow-save-updater/last_commit.txt", "w");
+            if (lc) { fputs(commit_sha, lc); fclose(lc); }
+            LOG("cache: stored %d files for commit %s\n", module_count, commit_sha);
         }
 
-        char arch_msg[80];
-        snprintf(arch_msg, sizeof(arch_msg), "%d Lua files (%.12s)", module_count, commit_sha[0] ? commit_sha : "unknown");
+        char arch_msg[96];
+        snprintf(arch_msg, sizeof(arch_msg), "%d Lua files (%s)", module_count, release_version);
         gui_step(GUI_STEP_COMMIT, GUI_DONE, arch_msg);
-        LOG("zip extracted: %d lua files, commit prefix='%s'\n", module_count, commit_sha);
+        LOG("release extracted: %d lua files, version=%s\n", module_count, release_version);
     }
 
-    /* Step 2: fetch Artemis common/ files (core.lua + others) to save:/ root */
-    gui_step(GUI_STEP_DOWNLOAD, GUI_ACTIVE, "Fetching Artemis files\xe2\x80\xa6");
-    {
-        int artemis_ok = 1;
-        char fail_name[64] = {0};
-        for (int fi = 0; common_filenames[fi] && fi < MAX_COMMON_FILES; fi++) {
-            char url[512];
-            snprintf(url, sizeof(url), "%s%s", ARTEMIS_COMMON_BASE, common_filenames[fi]);
-            u8 *fbuf = (u8 *)malloc(MAX_FILE);
-            if (!fbuf) {
-                snprintf(fail_name, sizeof(fail_name), "%s", common_filenames[fi]);
-                artemis_ok = 0; break;
-            }
-            Buf fb = {fbuf, 0, MAX_FILE};
-            if (fetch(url, &fb) != 0 || fb.len == 0) {
-                free(fbuf);
-                if (gui_cancelled()) { clear_downloads(); return; }
-                snprintf(fail_name, sizeof(fail_name), "%s", common_filenames[fi]);
-                artemis_ok = 0; break;
-            }
-            /* Compact the allocation */
-            u8 *compact = realloc(fb.buf, fb.len ? fb.len : 1);
-            if (compact) { fb.buf = compact; fb.cap = fb.len; }
-            downloaded_common[fi].buf = fb.buf;
-            downloaded_common[fi].len = fb.len;
-            downloaded_common[fi].cap = fb.cap;
-            common_count = fi + 1;
-            LOG("artemis common: fetched %s (%zu bytes)\n", common_filenames[fi], fb.len);
-        }
-        /* Also fetch seedsow_save/ files (e.g. core.lua) into the same array */
-        for (int fi = 0; artemis_ok && save_filenames[fi] && common_count < MAX_COMMON_FILES; fi++) {
-            char url[512];
-            snprintf(url, sizeof(url), "%s%s", ARTEMIS_SAVE_BASE, save_filenames[fi]);
-            u8 *fbuf = (u8 *)malloc(MAX_FILE);
-            if (!fbuf) {
-                snprintf(fail_name, sizeof(fail_name), "%s", save_filenames[fi]);
-                artemis_ok = 0; break;
-            }
-            Buf fb = {fbuf, 0, MAX_FILE};
-            if (fetch(url, &fb) != 0 || fb.len == 0) {
-                free(fbuf);
-                if (gui_cancelled()) { clear_downloads(); return; }
-                snprintf(fail_name, sizeof(fail_name), "%s", save_filenames[fi]);
-                artemis_ok = 0; break;
-            }
-            u8 *compact = realloc(fb.buf, fb.len ? fb.len : 1);
-            if (compact) { fb.buf = compact; fb.cap = fb.len; }
-            downloaded_common[common_count].buf = fb.buf;
-            downloaded_common[common_count].len = fb.len;
-            downloaded_common[common_count].cap = fb.cap;
-            /* Point common_filenames slot to the save_filenames entry */
-            common_filenames[common_count] = save_filenames[fi];
-            common_count++;
-            LOG("artemis save: fetched %s (%zu bytes)\n", save_filenames[fi], fb.len);
-        }
-        if (!artemis_ok) {
-            clear_downloads();
-            gui_step(GUI_STEP_DOWNLOAD, GUI_FAILED, "Could not fetch Artemis files");
-            char errmsg[320];
-            snprintf(errmsg, sizeof(errmsg), "Failed on %s: %s\nNothing was written to the save.", fail_name,
-                     download_error[0] ? download_error : "Server returned an empty file");
-            gui_result(0, "Download failed", errmsg);
-            return;
-        }
+    /* Step 2: extract all Artemis files from the release asset. */
+    gui_step(GUI_STEP_DOWNLOAD, GUI_ACTIVE, "Downloading Artemis release\xe2\x80\xa6");
+    u8 *artemis_zip = (u8 *)malloc(MAX_ZIP);
+    if (!artemis_zip) {
+        clear_downloads();
+        gui_step(GUI_STEP_DOWNLOAD, GUI_FAILED, "Out of memory");
+        gui_result(0, "Memory error", NULL);
+        return;
     }
+    Buf artemis_buf = {artemis_zip, 0, MAX_ZIP};
+    if (fetch(ARTEMIS_RELEASE_ARCHIVE, &artemis_buf) != 0 || artemis_buf.len < 4) {
+        free(artemis_zip);
+        clear_downloads();
+        if (gui_cancelled()) return;
+        gui_step(GUI_STEP_DOWNLOAD, GUI_FAILED, "Could not download Artemis release");
+        gui_result(0, "Download failed", download_error[0] ? download_error : "Server returned an empty archive");
+        return;
+    }
+    if (zip_extract_artemis(artemis_zip, artemis_buf.len) != 0) {
+        free(artemis_zip);
+        clear_downloads();
+        gui_step(GUI_STEP_DOWNLOAD, GUI_FAILED, "Unsupported Artemis release archive");
+        gui_result(0, "Archive error", "The release archive did not contain all required Artemis files. Nothing was written to the save.");
+        return;
+    }
+    free(artemis_zip);
     char artemis_msg[64];
     snprintf(artemis_msg, sizeof(artemis_msg), "%d Artemis files", common_count);
     gui_step(GUI_STEP_DOWNLOAD, GUI_DONE, artemis_msg);
     LOG("artemis: %d files fetched total\n", common_count);
+
+    char save_hash[65], installed_id[64];
+    save_content_hash(save_hash);
+    save_installed_id(choice, installed_id);
+    const char *version = release_version;
+    if (!confirm_same_version(installed_id, version, save_hash)) {
+        clear_downloads();
+        return;
+    }
 
     /* Step 5: write and commit */
     if (gui_poll_cancel()) { clear_downloads(); return; }
@@ -804,6 +911,8 @@ static void run_save_update(void) {
         gui_result(0, "Install failed", save_error);
         return;
     }
+    if (installed_store(installed_id, version, save_hash) != 0)
+        LOG("installed: could not store state for %s\n", installed_id);
     gui_step(GUI_STEP_INSTALL, GUI_DONE, "Save written and committed");
     gui_result(1, "Save updated!",
         "The Lua modules and Artemis files have been written to your Seedsow Lullaby save. Launch the game to run the exploit.");
@@ -829,7 +938,7 @@ static void run_kaihen_update(void) {
 
     char tag[64] = {0}, asset_url[512] = {0}, digest_hex[65] = {0};
     json_str((char *)json_buf, "tag_name", tag, sizeof(tag));
-    json_asset_url((char *)json_buf, asset_url, sizeof(asset_url));
+    json_asset_url((char *)json_buf, "browser_download_url", asset_url, sizeof(asset_url));
     json_digest((char *)json_buf, digest_hex);
     LOG("kaihen: json bytes=%zu tag='%s' asset_url='%s'\n", jb.len, tag, asset_url);
     free(json_buf);
@@ -839,8 +948,9 @@ static void run_kaihen_update(void) {
         gui_result(0, "Release error", "Could not find a downloadable asset in the latest kaiHEN release.");
         return;
     }
+    const char *version = tag[0] ? tag : "unknown";
     char tag_msg[80];
-    snprintf(tag_msg, sizeof(tag_msg), "Release %s", tag);
+    snprintf(tag_msg, sizeof(tag_msg), "Release %s", version);
     gui_step(GUI_STEP_COMMIT, GUI_DONE, tag_msg);
 
     /* Step 2: download ZIP */
@@ -869,6 +979,13 @@ static void run_kaihen_update(void) {
     }
     gui_step(GUI_STEP_UNUSED3, GUI_DONE, digest_hex[0] ? "Checksum OK" : "Checksum skipped (no digest in release)");
 
+    char download_hash[65];
+    sha256_hex(zip_buf, zb.len, download_hash);
+    if (!confirm_same_version("kaihen", version, download_hash)) {
+        free(zip_buf);
+        return;
+    }
+
     /* Ask about hbmenu.nro */
     int replace_hbmenu = gui_ask("Replace hbmenu.nro?",
                                "The kaiHEN ZIP includes a new hbmenu.nro.\nKeep your current one or replace it?",
@@ -885,6 +1002,8 @@ static void run_kaihen_update(void) {
         gui_result(0, "Extraction failed", "Could not extract any files from the ZIP. The archive may be unsupported.");
         return;
     }
+    if (installed_store("kaihen", version, download_hash) != 0)
+        LOG("installed: could not store kaiHEN state\n");
     char ext_msg[64];
     snprintf(ext_msg, sizeof(ext_msg), "%d file%s extracted", n, n == 1 ? "" : "s");
     gui_step(GUI_STEP_INSTALL, GUI_DONE, ext_msg);
@@ -901,6 +1020,7 @@ int main(void) {
 
     g_log = fopen("sdmc:/seedsow_log.txt", "w");
     LOG("=== seedsow-save-injector started ===\n");
+    load_proxy_config();
 
     gui_init();
 

@@ -23,7 +23,7 @@ export CFLAGS := -g -Wall -O2 -D__SWITCH__ -D__SWITCH2__ -ffunction-sections -fd
 export LDFLAGS := $(ARCH) -specs=$(LIBNX)/switch.specs -Wl,--gc-sections
 
 SFILES :=
-CFILES := $(SOURCES)/main.c $(SOURCES)/gui.c $(SOURCES)/cache.c
+CFILES := $(SOURCES)/main.c $(SOURCES)/gui.c $(SOURCES)/cache.c $(SOURCES)/installed.c
 OFILES := $(patsubst $(SOURCES)/%.c,$(BUILD)/%.o,$(CFILES))
 
 .PHONY: all clean

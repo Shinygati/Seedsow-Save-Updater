@@ -16,7 +16,7 @@ static const u32 C_ACCENT = RGB(94, 204, 188), C_TEXT = RGB(240, 245, 250), C_MU
 static const u32 C_DIM = RGB(64, 80, 102), C_RED = RGB(236, 98, 98), C_GOLD = RGB(236, 190, 92);
 
 static const char *step_names[GUI_STEP_COUNT] = {
-    "Find Seedsow saves", "Check GitLab commit", "Download Lua modules",
+    "Find Seedsow saves", "Download GitLab release", "Fetch Artemis release",
     "", "", "Write and commit save"};
 static Framebuffer fb;
 static PadState pad;
