@@ -8,11 +8,11 @@ The app has two tools on its main menu.
 
 Scans your consoles for a Seedsow Lullaby save (Demo `010042d022aea000` or Full `0100ee5021c9e000`), lets you pick a profile, then:
 
-1. Loads the latest Lua modules from the `rushinz/seedsow-semi-untethered` GitLab repository — downloaded as a single archive, or loaded from the on-SD cache when the save is already current for that commit.
-2. Fetches the Artemis launcher base files (`common/` and `seedsow_save/`) from `alula/switch-artemis-launcher`.
+1. Loads the Lua modules from the latest `rushinz/seedsow-semi-untethered` GitLab release's standalone ZIP, or from the on-SD cache when it matches that release's commit.
+2. Downloads `seedsow_save.zip` from the latest `alula/switch-artemis-launcher` release and extracts all nine launcher files.
 3. Writes everything into the selected save and commits it.
 
-Downloaded modules are cached under `sdmc:/switch/Seedsow-Save-Updater/cache/<commit>`, with the current commit recorded in `last_commit.txt`. The next run skips the download entirely when the save is already on the latest commit.
+Downloaded modules are cached under `sdmc:/switch/seedsow-save-updater/cache/<commit>`, with the current commit recorded in `last_commit.txt`. The next run skips the download entirely when the save is already on the latest commit.
 
 All files are written flat to the save root (`save:/`) — no subfolders. `inject.lua` loads `core.lua` / `exploita.lua` and prefers the updated `*2.lua` variants (`core2.lua`, `exploita2.lua`, `inject2.lua`) when they're present.
 
@@ -29,6 +29,16 @@ Full-screen framebuffer UI: a progress screen that ticks through each step (cach
 Place `seedsow-save-injector.nro` in `sdmc:/switch/` and launch it from a Switch 2 homebrew environment with permission to open the game save. Internet access is required, and the game should be closed while its save is changed.
 
 The app overwrites files in the selected profile's existing save — **make a backup first.** A failed write is reported and no commit is requested, though interruption mid-write has not been tested on hardware.
+
+After a successful installation, the app records its version and SHA-256 hash in a readable JSON file under `sdmc:/switch/seedsow-save-updater/installed/`. kaiHEN has one record; each Seedsow profile has a separate record for its Demo or Full Game save. When a newly downloaded installation has the same version and hash as the recorded installation, the app asks for confirmation before overwriting it. Installations made before this tracking was introduced have no record and are not prompted on their next update.
+
+### HTTP proxy
+
+To route all downloads through an HTTP proxy, create `sdmc:/switch/seedsow-save-updater/config.ini`:
+
+```ini
+proxy=http://192.168.1.20:3128
+```
 
 ## Building
 
